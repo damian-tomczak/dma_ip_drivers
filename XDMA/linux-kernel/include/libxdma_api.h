@@ -74,6 +74,10 @@ void *xdma_device_open(const char *mod_name, struct pci_dev *pdev,
  */
 void xdma_device_close(struct pci_dev *pdev, void *dev_handle);
 
+/* System sleep helpers, with callers drained and PCI configuration accessible. */
+int xdma_device_suspend(struct pci_dev *pdev, void *dev_handle);
+int xdma_device_resume(struct pci_dev *pdev, void *dev_handle);
+
 /* 
  * xdma_device_restart - restart the fpga
  * @pdev: ptr to struct pci_dev

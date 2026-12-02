@@ -24,15 +24,17 @@
 #include <linux/types.h>
 #include <linux/errno.h>
 #include <linux/aer.h>
+#include <linux/pm.h>
 /* include early, to verify it depends only on the headers above */
 #include "libxdma_api.h"
 #include "libxdma.h"
 #include "xdma_mod.h"
 #include "xdma_cdev.h"
+#include "groad_drm.h"
 #include "version.h"
 
-#define DRV_MODULE_NAME		"xdma"
-#define DRV_MODULE_DESC		"Xilinx XDMA Reference Driver"
+#define DRV_MODULE_NAME		KBUILD_MODNAME
+#define DRV_MODULE_DESC		"GROADGPU KU5P DRM render and XDMA driver"
 
 static char version[] =
 	DRV_MODULE_DESC " " DRV_MODULE_NAME " v" DRV_MODULE_VERSION "\n";
@@ -44,6 +46,25 @@ MODULE_LICENSE("Dual BSD/GPL");
 
 /* SECTION: Module global variables */
 static int xpdev_cnt;
+static LIST_HEAD(groad_quarantined_devices);
+static DEFINE_MUTEX(groad_quarantine_lock);
+
+static bool groad_pci_quarantined(struct pci_dev *pdev)
+{
+	struct xdma_pci_dev *entry;
+	bool found = false;
+
+	mutex_lock(&groad_quarantine_lock);
+	list_for_each_entry(entry, &groad_quarantined_devices, quarantine_entry) {
+		if (entry->pci_domain == pci_domain_nr(pdev->bus) &&
+		    entry->pci_bus == pdev->bus->number && entry->pci_devfn == pdev->devfn) {
+			found = true;
+			break;
+		}
+	}
+	mutex_unlock(&groad_quarantine_lock);
+	return found;
+}
 
 static const struct pci_device_id pci_ids[] = {
 	{ PCI_DEVICE(0x10ee, 0x9048), },
@@ -120,15 +141,42 @@ MODULE_DEVICE_TABLE(pci, pci_ids);
 static void xpdev_free(struct xdma_pci_dev *xpdev)
 {
 	struct xdma_dev *xdev = xpdev->xdev;
+	bool quarantine;
 
+	/* Stop producers before touching the DMA engines or their BAR mappings. */
+	groad_drm_quiesce(xpdev->groad_drm);
+	if (xdev)
+		xdma_device_quiesce(xdev);
+	quarantine = groad_drm_has_quarantine(xpdev->groad_drm) ||
+		(xdev && xdma_device_dma_unsafe(xdev));
+
+	groad_drm_unregister(xpdev->groad_drm);
+	xpdev->groad_drm = NULL;
 	pr_info("xpdev 0x%p, destroy_interfaces, xdev 0x%p.\n", xpdev, xdev);
 	xpdev_destroy_interfaces(xpdev);
 	xpdev->xdev = NULL;
 	pr_info("xpdev 0x%p, xdev 0x%p xdma_device_close.\n", xpdev, xdev);
-	xdma_device_close(xpdev->pdev, xdev);
+	/* close can discover a new fault during its final idle check. Its
+	 * result must be consumed without dereferencing a freed xdev.
+	 */
+	if (xdma_device_close_checked(xpdev->pdev, xdev))
+		quarantine = true;
+	if (quarantine) {
+		/* No allocation can fail on this path: retain the existing record.
+		 * PCIe DMA idle does not prove that an old GPU DDR write has drained.
+		 */
+		pci_dev_get(xpdev->pdev);
+		__module_get(THIS_MODULE);
+		mutex_lock(&groad_quarantine_lock);
+		list_add_tail(&xpdev->quarantine_entry, &groad_quarantined_devices);
+		mutex_unlock(&groad_quarantine_lock);
+		dev_err(&xpdev->pdev->dev,
+			"unsafe GPU/DMA detach: resources retained and rebind blocked until host restart\n");
+	}
 	xpdev_cnt--;
 
-	kfree(xpdev);
+	if (!quarantine)
+		kfree(xpdev);
 }
 
 static struct xdma_pci_dev *xpdev_alloc(struct pci_dev *pdev)
@@ -138,6 +186,10 @@ static struct xdma_pci_dev *xpdev_alloc(struct pci_dev *pdev)
 	if (!xpdev)
 		return NULL;
 	memset(xpdev, 0, sizeof(*xpdev));
+	INIT_LIST_HEAD(&xpdev->quarantine_entry);
+	xpdev->pci_domain = pci_domain_nr(pdev->bus);
+	xpdev->pci_bus = pdev->bus->number;
+	xpdev->pci_devfn = pdev->devfn;
 
 	xpdev->magic = MAGIC_DEVICE;
 	xpdev->pdev = pdev;
@@ -156,6 +208,10 @@ static int probe_one(struct pci_dev *pdev, const struct pci_device_id *id)
 	struct xdma_dev *xdev;
 	void *hndl;
 
+	if (groad_pci_quarantined(pdev)) {
+		dev_err(&pdev->dev, "GPU/DMA resources remain quarantined; host restart required\n");
+		return -EIO;
+	}
 	xpdev = xpdev_alloc(pdev);
 	if (!xpdev)
 		return -ENOMEM;
@@ -166,6 +222,7 @@ static int probe_one(struct pci_dev *pdev, const struct pci_device_id *id)
 		rv = -EINVAL;
 		goto err_out;
 	}
+	xpdev->xdev = hndl;
 
 	if (xpdev->user_max > MAX_USER_IRQ) {
 		pr_err("Maximum users limit reached\n");
@@ -221,6 +278,13 @@ static int probe_one(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (rv)
 		goto err_out;
 
+	rv = groad_drm_register(xpdev);
+	if (rv) {
+		dev_err(&pdev->dev,
+			"GROAD DRM registration aborted XDMA probe: %d\n", rv);
+		goto err_out;
+	}
+
 	dev_set_drvdata(&pdev->dev, xpdev);
 
 	return 0;
@@ -260,12 +324,14 @@ static pci_ers_result_t xdma_error_detected(struct pci_dev *pdev,
 	case pci_channel_io_frozen:
 		pr_warn("dev 0x%p,0x%p, frozen state error, reset controller\n",
 			pdev, xpdev);
+		groad_drm_quiesce(xpdev->groad_drm);
 		xdma_device_offline(pdev, xpdev->xdev);
 		pci_disable_device(pdev);
 		return PCI_ERS_RESULT_NEED_RESET;
 	case pci_channel_io_perm_failure:
 		pr_warn("dev 0x%p,0x%p, failure state error, req. disconnect\n",
 			pdev, xpdev);
+		groad_drm_quiesce(xpdev->groad_drm);
 		return PCI_ERS_RESULT_DISCONNECT;
 	}
 	return PCI_ERS_RESULT_NEED_RESET;
@@ -276,6 +342,10 @@ static pci_ers_result_t xdma_slot_reset(struct pci_dev *pdev)
 	struct xdma_pci_dev *xpdev = dev_get_drvdata(&pdev->dev);
 
 	pr_info("0x%p restart after slot reset\n", xpdev);
+	if (xdma_device_dma_unsafe(xpdev->xdev)) {
+		groad_drm_resume(xpdev->groad_drm);
+		return PCI_ERS_RESULT_DISCONNECT;
+	}
 	if (pci_enable_device_mem(pdev)) {
 		pr_info("0x%p failed to renable after slot reset\n", xpdev);
 		return PCI_ERS_RESULT_DISCONNECT;
@@ -285,6 +355,7 @@ static pci_ers_result_t xdma_slot_reset(struct pci_dev *pdev)
 	pci_restore_state(pdev);
 	pci_save_state(pdev);
 	xdma_device_online(pdev, xpdev->xdev);
+	groad_drm_resume(xpdev->groad_drm);
 
 	return PCI_ERS_RESULT_RECOVERED;
 }
@@ -308,6 +379,7 @@ static void xdma_reset_prepare(struct pci_dev *pdev)
 	struct xdma_pci_dev *xpdev = dev_get_drvdata(&pdev->dev);
 
 	pr_info("dev 0x%p,0x%p.\n", pdev, xpdev);
+	groad_drm_quiesce(xpdev->groad_drm);
 	xdma_device_offline(pdev, xpdev->xdev);
 }
 
@@ -317,6 +389,7 @@ static void xdma_reset_done(struct pci_dev *pdev)
 
 	pr_info("dev 0x%p,0x%p.\n", pdev, xpdev);
 	xdma_device_online(pdev, xpdev->xdev);
+	groad_drm_resume(xpdev->groad_drm);
 }
 
 #elif KERNEL_VERSION(3, 16, 0) <= LINUX_VERSION_CODE
@@ -326,10 +399,13 @@ static void xdma_reset_notify(struct pci_dev *pdev, bool prepare)
 
 	pr_info("dev 0x%p,0x%p, prepare %d.\n", pdev, xpdev, prepare);
 
-	if (prepare)
+	if (prepare) {
+		groad_drm_quiesce(xpdev->groad_drm);
 		xdma_device_offline(pdev, xpdev->xdev);
-	else
+	} else {
 		xdma_device_online(pdev, xpdev->xdev);
+		groad_drm_resume(xpdev->groad_drm);
+	}
 }
 #endif
 
@@ -345,12 +421,87 @@ static const struct pci_error_handlers xdma_err_handler = {
 #endif
 };
 
+/* System sleep is distinct from AER/PCI reset recovery. PCI core handles
+ * saving/restoring standard configuration and D-state transitions. Keep IRQ
+ * allocations, but restore the endpoint's own registers after D0 returns.
+ */
+static int xdma_pm_suspend(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct xdma_pci_dev *xpdev = dev_get_drvdata(dev);
+	int ret, rollback;
+
+	if (!xpdev)
+		return 0;
+	ret = groad_drm_pm_suspend(xpdev->groad_drm);
+	if (ret)
+		return ret;
+	ret = xdma_device_suspend(pdev, xpdev->xdev);
+	if (ret) {
+		/* Busy/raw-DMA or unsupported mode leaves transport unchanged.
+		 * This device's resume callback is not called after suspend fails.
+		 */
+		if ((ret == -EBUSY || ret == -EOPNOTSUPP) &&
+		    !xdma_device_dma_unsafe(xpdev->xdev) &&
+		    !xdma_device_flag_check(xpdev->xdev, XDEV_FLAG_OFFLINE)) {
+			rollback = groad_drm_pm_resume(xpdev->groad_drm);
+			if (!rollback)
+				return ret;
+		}
+		groad_drm_pm_fail(xpdev->groad_drm);
+		xdma_device_quiesce(xpdev->xdev);
+		pci_clear_master(pdev);
+		dev_err(dev, "PM: XDMA suspend failed (%d); device remains offline\n", ret);
+		return ret;
+	}
+	pci_clear_master(pdev);
+	dev_info(dev, "PM: GROAD and XDMA suspended\n");
+	return 0;
+}
+
+static int xdma_pm_resume(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct xdma_pci_dev *xpdev = dev_get_drvdata(dev);
+	int ret;
+
+	if (!xpdev)
+		return 0;
+	/* Do not grant bus mastering to a stale/poisoned DMA engine. The
+	 * checked transport path restores IRQ routing and idle engine state.
+	 */
+	ret = xdma_device_resume(pdev, xpdev->xdev);
+	if (ret)
+		goto fail;
+	pci_set_master(pdev);
+	ret = groad_drm_pm_resume(xpdev->groad_drm);
+	if (ret)
+		goto fail;
+	return 0;
+fail:
+	groad_drm_pm_fail(xpdev->groad_drm);
+	xdma_device_quiesce(xpdev->xdev);
+	pci_clear_master(pdev);
+	dev_err(dev, "PM: resume failed (%d); device remains offline\n", ret);
+	return ret;
+}
+
+static const struct dev_pm_ops xdma_pm_ops = {
+	.suspend = xdma_pm_suspend,
+	.resume = xdma_pm_resume,
+	.freeze = xdma_pm_suspend,
+	.thaw = xdma_pm_resume,
+	.poweroff = xdma_pm_suspend,
+	.restore = xdma_pm_resume,
+};
+
 static struct pci_driver pci_driver = {
 	.name = DRV_MODULE_NAME,
 	.id_table = pci_ids,
 	.probe = probe_one,
 	.remove = remove_one,
 	.err_handler = &xdma_err_handler,
+	.driver.pm = &xdma_pm_ops,
 };
 
 static int xdma_mod_init(void)

@@ -74,6 +74,11 @@ struct xdma_cdev {
 
 /* XDMA PCIe device specific book-keeping */
 struct xdma_pci_dev {
+	/* Retained after an unsafe detach; blocks rebind/VRAM reuse until reboot. */
+	struct list_head quarantine_entry;
+	int pci_domain;
+	u8 pci_bus;
+	u8 pci_devfn;
 	unsigned long magic;		/* structure ID for sanity checks */
 	struct pci_dev *pdev;	/* pci device struct from probe() */
 	struct xdma_dev *xdev;
@@ -96,6 +101,7 @@ struct xdma_pci_dev {
 	struct xdma_cdev bypass_cdev_base;
 
 	struct xdma_cdev xvc_cdev;
+	struct groad_drm_device *groad_drm;
 
 	void *data;
 };

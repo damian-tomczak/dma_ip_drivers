@@ -466,6 +466,8 @@ struct xdma_transfer {
 };
 
 struct xdma_request_cb {
+	/* Retained permanently if hardware ownership cannot be revoked. */
+	struct list_head quarantine_entry;
 	struct sg_table *sgt;
 	u64 ep_addr;
 	unsigned int aperture;
@@ -525,6 +527,7 @@ struct xdma_engine {
 
 	/* Transfer list management */
 	struct list_head transfer_list;	/* queue of transfers */
+	struct list_head quarantined_requests;
 
 	/* Members applicable to AXI-ST C2H (cyclic) transfers */
 	struct xdma_result *cyclic_result;
@@ -583,6 +586,7 @@ struct xdma_user_irq {
 
 /* XDMA PCIe device specific book-keeping */
 #define XDEV_FLAG_OFFLINE	0x1
+#define XDEV_FLAG_DMA_UNSAFE	0x2 /* sticky; software online cannot clear */
 struct xdma_dev {
 	struct list_head list_head;
 	struct list_head rcu_node;
@@ -595,6 +599,7 @@ struct xdma_dev {
 
 	spinlock_t lock;		/* protects concurrent access */
 	unsigned int flags;
+	bool pm_suspended; /* IRQ handlers must not access powered-down BARs */
 
 	/* PCIe BAR management */
 	void __iomem *bar[XDMA_BAR_NUM];	/* addresses for mapped BARs */
@@ -685,6 +690,20 @@ struct xdma_dev *xdev_find_by_pdev(struct pci_dev *pdev);
 
 void xdma_device_offline(struct pci_dev *pdev, void *dev_handle);
 void xdma_device_online(struct pci_dev *pdev, void *dev_handle);
+/* System sleep only: caller drains clients first; IRQ allocations survive.
+ * Suspend refuses active/unsafe DMA. Resume never clears DMA_UNSAFE and
+ * leaves the device offline on failure. PCI config must be restored first.
+ */
+int xdma_device_suspend(struct pci_dev *pdev, void *dev_handle);
+int xdma_device_resume(struct pci_dev *pdev, void *dev_handle);
+/* Process context. Blocks future submission; 0 means confirmed DMA idle.
+ * Unsafe DMA remains quarantined until host reboot, including across close.
+ * Callers must quiesce their workers before freeing any DMA payload buffers.
+ */
+int xdma_device_quiesce(void *dev_handle);
+bool xdma_device_dma_unsafe(void *dev_handle);
+/* 0: handle freed or NULL; -EIO: unsafe handle retained. Never inspect after 0. */
+int xdma_device_close_checked(struct pci_dev *pdev, void *dev_handle);
 
 int xdma_performance_submit(struct xdma_dev *xdev, struct xdma_engine *engine);
 struct xdma_transfer *engine_cyclic_stop(struct xdma_engine *engine);
@@ -697,4 +716,7 @@ int engine_service_poll(struct xdma_engine *engine, u32 expected_desc_count);
 ssize_t xdma_xfer_aperture(struct xdma_engine *engine, bool write, u64 ep_addr,
 			unsigned int aperture, struct sg_table *sgt,
 			bool dma_mapped, int timeout_ms);
+ssize_t xdma_xfer_submit(void *dev_hndl, int channel, bool write, u64 ep_addr,
+			 struct sg_table *sgt, bool dma_mapped,
+			 int timeout_ms);
 #endif /* XDMA_LIB_H */

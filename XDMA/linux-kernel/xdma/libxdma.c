@@ -27,6 +27,8 @@
 #include <linux/errno.h>
 #include <linux/sched.h>
 #include <linux/vmalloc.h>
+#include <linux/iopoll.h>
+#include <linux/scatterlist.h>
 
 #include "libxdma.h"
 #include "libxdma_api.h"
@@ -52,6 +54,17 @@ unsigned int desc_blen_max = XDMA_DESC_BLEN_MAX;
 module_param(desc_blen_max, uint, 0644);
 MODULE_PARM_DESC(desc_blen_max,
 		 "per descriptor max. buffer length, default is (1 << 28) - 1");
+
+/*
+ * Keep descriptors and payload buffers below 4 GiB on hosts where the XDMA
+ * requester stalls while fetching 64-bit DMA addresses.  This is fixed at
+ * probe time; changing it on a live device would invalidate existing DMA
+ * mappings.
+ */
+static unsigned int dma_address_bits = 32;
+module_param(dma_address_bits, uint, 0444);
+MODULE_PARM_DESC(dma_address_bits,
+		 "host DMA address width (32 or 64), default is 32");
 
 #define XDMA_PERF_NUM_DESC 128
 
@@ -411,6 +424,33 @@ static int engine_reg_dump(struct xdma_engine *engine)
 	return 0;
 }
 
+/* Preserve the cause before STOP rewrites control/status. s in the old xfer
+ * message is a software enum, not the XDMA hardware BUSY bit.
+ */
+static void engine_transfer_failure_dump(struct xdma_engine *engine)
+{
+	struct xdma_dev *xdev = engine->xdev;
+	struct interrupt_regs *irq = xdev->bar[xdev->config_bar_idx] +
+				    XDMA_OFS_INT_CTRL;
+
+	if (pci_channel_offline(xdev->pdev) || READ_ONCE(xdev->pm_suspended)) {
+		dev_warn(&xdev->pdev->dev, "%s DMA failure: PCIe/BAR unavailable\n",
+			 engine->name);
+		return;
+	}
+	dev_warn(&xdev->pdev->dev,
+		 "%s DMA failure before stop: id=%#x status=%#x control=%#x completed=%u dequeued=%d engine_irq=%#x channel_irq=%#x request=%#x pending=%#x irq_count=%d\n",
+		 engine->name, read_register(&engine->regs->identifier),
+		 read_register(&engine->regs->status),
+		 read_register(&engine->regs->control),
+		 read_register(&engine->regs->completed_desc_count),
+		 engine->desc_dequeued,
+		 read_register(&engine->regs->interrupt_enable_mask),
+		 read_register(&irq->channel_int_enable),
+		 read_register(&irq->channel_int_request),
+		 read_register(&irq->channel_int_pending), xdev->irq_count);
+}
+
 static void engine_status_dump(struct xdma_engine *engine)
 {
 	u32 v = engine->status;
@@ -576,6 +616,95 @@ static int xdma_engine_stop(struct xdma_engine *engine)
 	return 0;
 }
 
+/* PG195 defines BUSY as descriptor-buffer contents or outstanding DMA
+ * requests. Clearing RUN, or engine->running, does not establish DMA idle.
+ * Poll outside engine->lock so interrupts are not disabled for this bound.
+ */
+#define XDMA_STOP_TIMEOUT_US 100000
+
+bool xdma_device_dma_unsafe(void *dev_hndl)
+{
+	struct xdma_dev *xdev = dev_hndl;
+
+	return !xdev || xdma_device_flag_check(xdev, XDEV_FLAG_DMA_UNSAFE);
+}
+
+static void xdma_mark_dma_unsafe(struct xdma_dev *xdev)
+{
+	if (!xdma_device_flag_test_n_set(xdev, XDEV_FLAG_DMA_UNSAFE)) {
+		/* Quarantined DMA mappings and descriptors outlive PCI remove. */
+		pci_dev_get(xdev->pdev);
+		__module_get(THIS_MODULE);
+		/* Contain further PCIe requests; this is not evidence that pending
+		 * AXI writes or prior PCIe requests have completed. Keep quarantine.
+		 */
+		pci_clear_master(xdev->pdev);
+		dev_err(&xdev->pdev->dev,
+			"XDMA stop not confirmed; device permanently offline, DMA memory retained until reboot\n");
+	}
+	xdma_device_flag_set(xdev, XDEV_FLAG_OFFLINE);
+}
+
+/* engine->lock must be held. Prevent deferred completion from restarting. */
+static void engine_halt_begin(struct xdma_engine *engine)
+{
+	xdma_device_flag_set(engine->xdev, XDEV_FLAG_OFFLINE);
+	engine->shutdown |= ENGINE_SHUTDOWN_REQUEST;
+	xdma_engine_stop(engine);
+}
+
+static int engine_wait_idle(struct xdma_engine *engine)
+{
+	u32 value;
+	u32 expected_id = engine->dir == DMA_TO_DEVICE ? XDMA_ID_H2C : XDMA_ID_C2H;
+	int ret;
+
+	if (pci_channel_offline(engine->xdev->pdev))
+		goto unsafe;
+	ret = read_poll_timeout(read_register, value,
+		value != ~0U && !(value & XDMA_STAT_BUSY),
+		100, XDMA_STOP_TIMEOUT_US, false, &engine->regs->status);
+	if (ret || pci_channel_offline(engine->xdev->pdev) ||
+	    (read_register(&engine->regs->identifier) >> 16) != expected_id)
+		goto unsafe;
+	engine->status = value;
+	return 0;
+
+unsafe:
+	xdma_mark_dma_unsafe(engine->xdev);
+	return -ETIMEDOUT;
+}
+
+int xdma_device_quiesce(void *dev_hndl)
+{
+	struct xdma_dev *xdev = dev_hndl;
+	int direction, channel;
+	int ret = 0;
+
+	if (!xdev)
+		return -EINVAL;
+	xdma_device_flag_set(xdev, XDEV_FLAG_OFFLINE);
+	for (direction = 0; direction < 2; direction++) {
+		int count = direction ? xdev->c2h_channel_max : xdev->h2c_channel_max;
+		struct xdma_engine *engines = direction ? xdev->engine_c2h : xdev->engine_h2c;
+
+		for (channel = 0; channel < count; channel++) {
+			struct xdma_engine *engine = &engines[channel];
+			unsigned long flags;
+
+			if (engine->magic != MAGIC_ENGINE)
+				continue;
+			spin_lock_irqsave(&engine->lock, flags);
+			engine_halt_begin(engine);
+			spin_unlock_irqrestore(&engine->lock, flags);
+			if (engine_wait_idle(engine))
+				ret = -ETIMEDOUT;
+		}
+	}
+	/* A later idle read cannot reclaim memory whose ownership was lost. */
+	return xdma_device_dma_unsafe(xdev) ? -EIO : ret;
+}
+
 static int engine_start_mode_config(struct xdma_engine *engine)
 {
 	u32 w;
@@ -689,6 +818,9 @@ static struct xdma_transfer *engine_start(struct xdma_engine *engine)
 		pr_err("dma engine NULL\n");
 		return NULL;
 	}
+	if (xdma_device_flag_check(engine->xdev, XDEV_FLAG_OFFLINE) ||
+	    (engine->shutdown & ENGINE_SHUTDOWN_REQUEST))
+		return NULL;
 
 	/* engine must be idle */
 	if (engine->running) {
@@ -1386,6 +1518,9 @@ static irqreturn_t xdma_isr(int irq, void *dev_id)
 		return IRQ_NONE;
 	}
 
+	if (READ_ONCE(xdev->pm_suspended))
+		return IRQ_NONE;
+
 	irq_regs = (struct interrupt_regs *)(xdev->bar[xdev->config_bar_idx] +
 					     XDMA_OFS_INT_CTRL);
 
@@ -1475,6 +1610,8 @@ static irqreturn_t xdma_user_irq(int irq, void *dev_id)
 		return IRQ_NONE;
 	}
 	user_irq = (struct xdma_user_irq *)dev_id;
+	if (READ_ONCE(user_irq->xdev->pm_suspended))
+		return IRQ_NONE;
 
 	return user_irq_service(irq, user_irq);
 }
@@ -1504,6 +1641,9 @@ static irqreturn_t xdma_channel_irq(int irq, void *dev_id)
 		dbg_irq("%s(irq=%d) xdev=%p ??\n", __func__, irq, xdev);
 		return IRQ_NONE;
 	}
+
+	if (READ_ONCE(xdev->pm_suspended))
+		return IRQ_NONE;
 
 	irq_regs = (struct interrupt_regs *)(xdev->bar[xdev->config_bar_idx] +
 					     XDMA_OFS_INT_CTRL);
@@ -2405,7 +2545,7 @@ static void xdma_desc_set(struct xdma_desc *desc, dma_addr_t rc_bus_addr,
 static int transfer_abort(struct xdma_engine *engine,
 			  struct xdma_transfer *transfer)
 {
-	struct xdma_transfer *head;
+	struct xdma_transfer *entry;
 
 	if (!engine) {
 		pr_err("dma engine NULL\n");
@@ -2426,13 +2566,12 @@ static int transfer_abort(struct xdma_engine *engine,
 	pr_info("abort transfer 0x%p, desc %d, engine desc queued %d.\n",
 		transfer, transfer->desc_num, engine->desc_dequeued);
 
-	head = list_entry(engine->transfer_list.next, struct xdma_transfer,
-			  entry);
-	if (head == transfer)
-		list_del(engine->transfer_list.next);
-	else
-		pr_info("engine %s, transfer 0x%p NOT found, 0x%p.\n",
-			engine->name, transfer, head);
+	list_for_each_entry(entry, &engine->transfer_list, entry) {
+		if (entry == transfer) {
+			list_del_init(&transfer->entry);
+			break;
+		}
+	}
 
 	if (transfer->state == TRANSFER_STATE_SUBMITTED)
 		transfer->state = TRANSFER_STATE_ABORTED;
@@ -2490,7 +2629,8 @@ static int transfer_queue(struct xdma_engine *engine,
 	put_cpu();
 
 	/* engine is being shutdown; do not accept new transfers */
-	if (engine->shutdown & ENGINE_SHUTDOWN_REQUEST) {
+	if ((engine->shutdown & ENGINE_SHUTDOWN_REQUEST) ||
+	    xdma_device_flag_check(xdev, XDEV_FLAG_OFFLINE)) {
 		pr_info("engine %s offline, transfer 0x%p not queued.\n",
 			engine->name, transfer);
 		rv = -EBUSY;
@@ -2509,6 +2649,9 @@ static int transfer_queue(struct xdma_engine *engine,
 		transfer_started = engine_start(engine);
 		if (!transfer_started) {
 			pr_err("Failed to start dma engine\n");
+			list_del_init(&transfer->entry);
+			transfer->state = TRANSFER_STATE_ABORTED;
+			rv = -EIO;
 			goto shutdown;
 		}
 		dbg_tfr("transfer=0x%p started %s engine with transfer 0x%p.\n",
@@ -2559,6 +2702,9 @@ static void engine_alignments(struct xdma_engine *engine)
 static void engine_free_resource(struct xdma_engine *engine)
 {
 	struct xdma_dev *xdev = engine->xdev;
+
+	if (xdma_device_dma_unsafe(xdev))
+		return;
 
 	/* Release memory use for descriptor writebacks */
 	if (engine->poll_mode_addr_virt) {
@@ -2976,6 +3122,10 @@ static int transfer_init(struct xdma_engine *engine,
 
 	/* lock the engine state */
 	spin_lock_irqsave(&engine->lock, flags);
+	if (xdma_device_flag_check(engine->xdev, XDEV_FLAG_OFFLINE)) {
+		spin_unlock_irqrestore(&engine->lock, flags);
+		return -EBUSY;
+	}
 	/* initialize wait queue */
 #if HAS_SWAKE_UP
 	init_swait_queue_head(&xfer->wq);
@@ -3154,6 +3304,41 @@ static struct xdma_request_cb *xdma_init_request(struct sg_table *sgt,
 	return req;
 }
 
+/* Called only after STOP failed to prove idle, with desc_lock held. Do not
+ * keep pointers into a synchronous caller's stack SG table (GROAD uses one).
+ * The descriptor image, DMA mapping and request deliberately survive close.
+ * For lib-mapped user pages, take independent references before the caller
+ * releases its pins. Pre-mapped payload ownership remains with the caller;
+ * callers must retain that allocation when dma_unsafe is true.
+ */
+static void quarantine_sync_request(struct xdma_engine *engine,
+		struct xdma_request_cb *req, struct sg_table *sgt, bool dma_mapped)
+{
+	unsigned long flags;
+	unsigned int i;
+	struct sg_page_iter page_iter;
+
+	if (!dma_mapped) {
+		for_each_sg_page(sgt->sgl, &page_iter, sgt->orig_nents, 0)
+			get_page(sg_page_iter_page(&page_iter));
+	}
+	spin_lock_irqsave(&engine->lock, flags);
+	for (i = 0; i < ARRAY_SIZE(req->tfer); i++) {
+		struct xdma_transfer *xfer = &req->tfer[i];
+
+		if (xfer->desc_num)
+			transfer_abort(engine, xfer);
+		xfer->cb = NULL;
+		xfer->sgt = NULL;
+		xfer->flags &= ~XFER_FLAG_NEED_UNMAP;
+	}
+	req->sgt = NULL;
+	req->sg = NULL;
+	req->cb = NULL;
+	list_add_tail(&req->quarantine_entry, &engine->quarantined_requests);
+	spin_unlock_irqrestore(&engine->lock, flags);
+}
+
 ssize_t xdma_xfer_aperture(struct xdma_engine *engine, bool write, u64 ep_addr,
 			unsigned int aperture, struct sg_table *sgt,
 			bool dma_mapped, int timeout_ms)
@@ -3234,6 +3419,11 @@ ssize_t xdma_xfer_aperture(struct xdma_engine *engine, bool write, u64 ep_addr,
 	dbg_tfr("%s, aperture: sg cnt %u.\n", engine->name, sgt->nents);
 
 	mutex_lock(&engine->desc_lock);
+	if (xdma_device_flag_check(xdev, XDEV_FLAG_OFFLINE)) {
+		mutex_unlock(&engine->desc_lock);
+		rv = -EIO;
+		goto unmap_sgl;
+	}
 
 	while (req->offset < req->total_len) {
 		unsigned long flags;
@@ -3398,6 +3588,9 @@ ssize_t xdma_xfer_aperture(struct xdma_engine *engine, bool write, u64 ep_addr,
 		case TRANSFER_STATE_FAILED:
 			pr_info("xfer 0x%p,%u, failed, ep 0x%llx.\n", xfer,
 				xfer->len, req->ep_addr - xfer->len);
+			engine_transfer_failure_dump(engine);
+			engine_halt_begin(engine);
+			transfer_abort(engine, xfer);
 			spin_unlock_irqrestore(&engine->lock, flags);
 
 #ifdef __LIBXDMA_DEBUG__
@@ -3410,20 +3603,9 @@ ssize_t xdma_xfer_aperture(struct xdma_engine *engine, bool write, u64 ep_addr,
 			/* transfer can still be in-flight */
 			pr_info("xfer 0x%p,%u, s 0x%x timed out, ep 0x%llx.\n",
 				xfer, xfer->len, xfer->state, req->ep_addr);
-			rv = engine_status_read(engine, 0, 1);
-			if (rv < 0) {
-				pr_err("Failed to read engine status\n");
-			} else if (rv == 0) {
-				//engine_status_dump(engine);
-				rv = transfer_abort(engine, xfer);
-				if (rv < 0) {
-					pr_err("Failed to stop engine\n");
-				} else if (rv == 0) {
-					rv = xdma_engine_stop(engine);
-					if (rv < 0)
-						pr_err("Failed to stop engine\n");
-				}
-			}
+			engine_transfer_failure_dump(engine);
+			engine_halt_begin(engine);
+			transfer_abort(engine, xfer);
 			spin_unlock_irqrestore(&engine->lock, flags);
 
 #ifdef __LIBXDMA_DEBUG__
@@ -3432,6 +3614,11 @@ ssize_t xdma_xfer_aperture(struct xdma_engine *engine, bool write, u64 ep_addr,
 #endif
 			rv = -ETIMEDOUT;
 			break;
+		}
+		if (rv < 0 && engine_wait_idle(engine)) {
+			quarantine_sync_request(engine, req, sgt, dma_mapped);
+			mutex_unlock(&engine->desc_lock);
+			return -EIO;
 		}
 
 		engine->desc_used -= xfer->desc_num;
@@ -3551,6 +3738,14 @@ ssize_t xdma_xfer_submit(void *dev_hndl, int channel, bool write, u64 ep_addr,
 	sg = sgt->sgl;
 	nents = req->sw_desc_cnt;
 	mutex_lock(&engine->desc_lock);
+	/* Another owner may have timed out while this request waited for the
+	 * descriptor bank. Check again before writing any descriptor memory.
+	 */
+	if (xdma_device_flag_check(xdev, XDEV_FLAG_OFFLINE)) {
+		mutex_unlock(&engine->desc_lock);
+		rv = -EIO;
+		goto unmap_sgl;
+	}
 
 	while (nents) {
 		unsigned long flags;
@@ -3628,6 +3823,9 @@ ssize_t xdma_xfer_submit(void *dev_hndl, int channel, bool write, u64 ep_addr,
 		case TRANSFER_STATE_FAILED:
 			pr_info("xfer 0x%p,%u, failed, ep 0x%llx.\n", xfer,
 				xfer->len, req->ep_addr - xfer->len);
+			engine_transfer_failure_dump(engine);
+			engine_halt_begin(engine);
+			transfer_abort(engine, xfer);
 			spin_unlock_irqrestore(&engine->lock, flags);
 
 #ifdef __LIBXDMA_DEBUG__
@@ -3640,20 +3838,9 @@ ssize_t xdma_xfer_submit(void *dev_hndl, int channel, bool write, u64 ep_addr,
 			/* transfer can still be in-flight */
 			pr_info("xfer 0x%p,%u, s 0x%x timed out, ep 0x%llx.\n",
 				xfer, xfer->len, xfer->state, req->ep_addr);
-			rv = engine_status_read(engine, 0, 1);
-			if (rv < 0) {
-				pr_err("Failed to read engine status\n");
-			} else if (rv == 0) {
-				//engine_status_dump(engine);
-				rv = transfer_abort(engine, xfer);
-				if (rv < 0) {
-					pr_err("Failed to stop engine\n");
-				} else if (rv == 0) {
-					rv = xdma_engine_stop(engine);
-					if (rv < 0)
-						pr_err("Failed to stop engine\n");
-				}
-			}
+			engine_transfer_failure_dump(engine);
+			engine_halt_begin(engine);
+			transfer_abort(engine, xfer);
 			spin_unlock_irqrestore(&engine->lock, flags);
 
 #ifdef __LIBXDMA_DEBUG__
@@ -3662,6 +3849,11 @@ ssize_t xdma_xfer_submit(void *dev_hndl, int channel, bool write, u64 ep_addr,
 #endif
 			rv = -ETIMEDOUT;
 			break;
+		}
+		if (rv < 0 && engine_wait_idle(engine)) {
+			quarantine_sync_request(engine, req, sgt, dma_mapped);
+			mutex_unlock(&engine->desc_lock);
+			return -EIO;
 		}
 
 		engine->desc_used -= xfer->desc_num;
@@ -4170,6 +4362,7 @@ static struct xdma_dev *alloc_dev_instance(struct pci_dev *pdev)
 		spin_lock_init(&engine->lock);
 		mutex_init(&engine->desc_lock);
 		INIT_LIST_HEAD(&engine->transfer_list);
+		INIT_LIST_HEAD(&engine->quarantined_requests);
 #if HAS_SWAKE_UP
 		init_swait_queue_head(&engine->shutdown_wq);
 		init_swait_queue_head(&engine->xdma_perf_wq);
@@ -4184,6 +4377,7 @@ static struct xdma_dev *alloc_dev_instance(struct pci_dev *pdev)
 		spin_lock_init(&engine->lock);
 		mutex_init(&engine->desc_lock);
 		INIT_LIST_HEAD(&engine->transfer_list);
+		INIT_LIST_HEAD(&engine->quarantined_requests);
 #if HAS_SWAKE_UP
 		init_swait_queue_head(&engine->shutdown_wq);
 		init_swait_queue_head(&engine->xdma_perf_wq);
@@ -4224,46 +4418,56 @@ static int request_regions(struct xdma_dev *xdev, struct pci_dev *pdev)
 	return rv;
 }
 
+static int set_dma_mask_bits(struct pci_dev *pdev, unsigned int bits)
+{
+	u64 mask = bits == 64 ? DMA_BIT_MASK(64) : DMA_BIT_MASK(32);
+	int rv;
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 16, 0)
+	rv = pci_set_dma_mask(pdev, mask);
+	if (!rv)
+		rv = pci_set_consistent_dma_mask(pdev, mask);
+#else
+	rv = dma_set_mask_and_coherent(&pdev->dev, mask);
+#endif
+	return rv;
+}
+
 static int set_dma_mask(struct pci_dev *pdev)
 {
+	unsigned int selected_bits;
+	int rv;
+
 	if (!pdev) {
 		pr_err("Invalid pdev\n");
 		return -EINVAL;
 	}
-
-	dbg_init("sizeof(dma_addr_t) == %ld\n", sizeof(dma_addr_t));
-	/* 64-bit addressing capability for XDMA? */
-#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 16, 0)
-	if (!pci_set_dma_mask(pdev, DMA_BIT_MASK(64))) 
-#else
-	if (!dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(64))) 
-#endif
-	{
-		/* query for DMA transfer */
-		/* @see Documentation/DMA-mapping.txt */
-		dbg_init("set_dma_mask(64)\n");
-#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 16, 0)
-		pci_set_consistent_dma_mask(pdev, DMA_BIT_MASK(64));
-#endif
-		/* use 64-bit DMA */
-		dbg_init("Using a 64-bit DMA mask.\n");
-	} else 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 16, 0)
-	if (!pci_set_dma_mask(pdev, DMA_BIT_MASK(32))) 
-#else
-	if (!dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32))) 
-#endif
-	{
-		dbg_init("Could not set 64-bit DMA mask.\n");
-#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 16, 0)
-		pci_set_consistent_dma_mask(pdev, DMA_BIT_MASK(32));
-#endif
-		/* use 32-bit DMA */
-		dbg_init("Using a 32-bit DMA mask.\n");
-	} else {
-		dbg_init("No suitable DMA possible.\n");
+	if (dma_address_bits != 32 && dma_address_bits != 64) {
+		dev_err(&pdev->dev,
+			"invalid dma_address_bits=%u; expected 32 or 64\n",
+			dma_address_bits);
 		return -EINVAL;
 	}
+
+	dbg_init("sizeof(dma_addr_t) == %ld\n", sizeof(dma_addr_t));
+
+	selected_bits = dma_address_bits;
+	rv = set_dma_mask_bits(pdev, selected_bits);
+	if (rv && selected_bits == 64) {
+		dev_warn(&pdev->dev,
+			 "64-bit DMA mask unavailable; falling back to 32-bit\n");
+		selected_bits = 32;
+		rv = set_dma_mask_bits(pdev, selected_bits);
+	}
+	if (rv) {
+		dev_err(&pdev->dev, "could not set a %u-bit DMA mask: %d\n",
+			selected_bits, rv);
+		return rv;
+	}
+
+	dev_info(&pdev->dev,
+		 "using %u-bit host DMA addresses (dma_address_bits=%u)\n",
+		 selected_bits, dma_address_bits);
 
 	return 0;
 }
@@ -4437,6 +4641,14 @@ void *xdma_device_open(const char *mname, struct pci_dev *pdev, int *user_max,
 	int rv = 0;
 
 	pr_info("%s device %s, 0x%p.\n", mname, dev_name(&pdev->dev), pdev);
+	/* Unsafe close deliberately keeps the old handle and BAR reservation.
+	 * Reject a raw unbind/rebind before any path can re-enable bus mastering.
+	 */
+	xdev = xdev_find_by_pdev(pdev);
+	if (xdev && xdma_device_dma_unsafe(xdev)) {
+		dev_err(&pdev->dev, "Refusing to reopen quarantined XDMA device until reboot\n");
+		return NULL;
+	}
 
 	/* allocate zeroed device book keeping structure */
 	xdev = alloc_dev_instance(pdev);
@@ -4548,17 +4760,18 @@ free_xdev:
 	return NULL;
 }
 
-void xdma_device_close(struct pci_dev *pdev, void *dev_hndl)
+int xdma_device_close_checked(struct pci_dev *pdev, void *dev_hndl)
 {
 	struct xdma_dev *xdev = (struct xdma_dev *)dev_hndl;
+	int direction, channel;
 
 	dbg_init("pdev 0x%p, xdev 0x%p.\n", pdev, dev_hndl);
 
 	if (!dev_hndl)
-		return;
+		return 0;
 
 	if (debug_check_dev_hndl(__func__, pdev, dev_hndl) < 0)
-		return;
+		return -EINVAL;
 
 	dbg_sg("remove(dev = 0x%p) where pdev->dev.driver_data = 0x%p\n", pdev,
 	       xdev);
@@ -4567,12 +4780,36 @@ void xdma_device_close(struct pci_dev *pdev, void *dev_hndl)
 		       (unsigned long)xdev->pdev, (unsigned long)pdev);
 	}
 
+	xdma_device_quiesce(xdev);
+
 	channel_interrupts_disable(xdev, ~0);
 	user_interrupts_disable(xdev, ~0);
 	read_interrupts(xdev);
 
 	irq_teardown(xdev);
 	disable_msi_msix(xdev, pdev);
+	for (direction = 0; direction < 2; direction++) {
+		int count = direction ? xdev->c2h_channel_max : xdev->h2c_channel_max;
+		struct xdma_engine *engines = direction ? xdev->engine_c2h : xdev->engine_h2c;
+
+		for (channel = 0; channel < count; channel++) {
+			struct xdma_engine *engine = &engines[channel];
+
+			if (engine->magic != MAGIC_ENGINE)
+				continue;
+			cancel_work_sync(&engine->work);
+			if (poll_mode && xdma_device_dma_unsafe(xdev))
+				xdma_thread_remove_work(engine);
+		}
+	}
+	if (xdma_device_dma_unsafe(xdev)) {
+		/* Do not unmap descriptors/writeback or release the BAR reservation:
+		 * a software unbind cannot establish that old DMA has stopped.
+		 * The pinned PCI reference and xdev deliberately survive remove.
+		 */
+		dev_err(&pdev->dev, "Retaining unsafe XDMA device and DMA resources until reboot\n");
+		return -EIO;
+	}
 
 	remove_engines(xdev);
 	unmap_bars(xdev, pdev);
@@ -4590,14 +4827,20 @@ void xdma_device_close(struct pci_dev *pdev, void *dev_hndl)
 	xdev_list_remove(xdev);
 
 	kfree(xdev);
+	return 0;
+}
+
+/* Preserve the upstream public API; callers that manage payload quarantine
+ * use close_checked to observe a failure discovered by the final idle poll.
+ */
+void xdma_device_close(struct pci_dev *pdev, void *dev_hndl)
+{
+	xdma_device_close_checked(pdev, dev_hndl);
 }
 
 void xdma_device_offline(struct pci_dev *pdev, void *dev_hndl)
 {
 	struct xdma_dev *xdev = (struct xdma_dev *)dev_hndl;
-	struct xdma_engine *engine;
-	int i;
-	int rv;
 
 	if (!dev_hndl)
 		return;
@@ -4606,39 +4849,7 @@ void xdma_device_offline(struct pci_dev *pdev, void *dev_hndl)
 		return;
 
 	pr_info("pdev 0x%p, xdev 0x%p.\n", pdev, xdev);
-	xdma_device_flag_set(xdev, XDEV_FLAG_OFFLINE);
-
-	/* wait for all engines to be idle */
-	for (i = 0; i < xdev->h2c_channel_max; i++) {
-		unsigned long flags;
-
-		engine = &xdev->engine_h2c[i];
-
-		if (engine->magic == MAGIC_ENGINE) {
-			spin_lock_irqsave(&engine->lock, flags);
-			engine->shutdown |= ENGINE_SHUTDOWN_REQUEST;
-
-			rv = xdma_engine_stop(engine);
-			if (rv < 0)
-				pr_err("Failed to stop engine\n");
-			spin_unlock_irqrestore(&engine->lock, flags);
-		}
-	}
-
-	for (i = 0; i < xdev->c2h_channel_max; i++) {
-		unsigned long flags;
-
-		engine = &xdev->engine_c2h[i];
-		if (engine->magic == MAGIC_ENGINE) {
-			spin_lock_irqsave(&engine->lock, flags);
-			engine->shutdown |= ENGINE_SHUTDOWN_REQUEST;
-
-			rv = xdma_engine_stop(engine);
-			if (rv < 0)
-				pr_err("Failed to stop engine\n");
-			spin_unlock_irqrestore(&engine->lock, flags);
-		}
-	}
+	xdma_device_quiesce(xdev);
 
 	/* turn off interrupts */
 	channel_interrupts_disable(xdev, ~0);
@@ -4661,6 +4872,10 @@ void xdma_device_online(struct pci_dev *pdev, void *dev_hndl)
 
 	if (debug_check_dev_hndl(__func__, pdev, dev_hndl) < 0)
 		return;
+	if (xdma_device_dma_unsafe(xdev)) {
+		dev_err(&pdev->dev, "Refusing to online unsafe XDMA device; reboot required\n");
+		return;
+	}
 
 	pr_info("pdev 0x%p, xdev 0x%p.\n", pdev, xdev);
 
@@ -4695,6 +4910,208 @@ void xdma_device_online(struct pci_dev *pdev, void *dev_hndl)
 
 	xdma_device_flag_clear(xdev, XDEV_FLAG_OFFLINE);
 	pr_info("xdev 0x%p, done.\n", xdev);
+}
+
+/* System PM retains the IRQ allocations: re-requesting them on every resume
+ * leaks/duplicates registrations and is unnecessary after PCI core restoration.
+ * The PM callbacks are serialized by the device core; all clients must have
+ * been drained before entry. Polling threads have a separate lifetime and are
+ * deliberately unsupported here until their suspend synchronization is proven.
+ */
+static int xdma_pm_engines(struct xdma_dev *xdev,
+			   struct xdma_engine **engines)
+{
+	int n = 0, i;
+
+	for (i = 0; i < xdev->h2c_channel_max; i++)
+		if (xdev->engine_h2c[i].magic == MAGIC_ENGINE)
+			engines[n++] = &xdev->engine_h2c[i];
+	for (i = 0; i < xdev->c2h_channel_max; i++)
+		if (xdev->engine_c2h[i].magic == MAGIC_ENGINE)
+			engines[n++] = &xdev->engine_c2h[i];
+	return n;
+}
+
+static void xdma_pm_sync_irqs(struct xdma_dev *xdev)
+{
+	int i;
+
+	if (xdev->msix_enabled) {
+		for (i = 0; i < xdev->h2c_channel_max; i++)
+			synchronize_irq(xdev->engine_h2c[i].msix_irq_line);
+		for (i = 0; i < xdev->c2h_channel_max; i++)
+			synchronize_irq(xdev->engine_c2h[i].msix_irq_line);
+		for (i = 0; i < xdev->user_max; i++) {
+			int idx = xdev->h2c_channel_max + xdev->c2h_channel_max + i;
+#if KERNEL_VERSION(4, 12, 0) <= LINUX_VERSION_CODE
+			synchronize_irq(pci_irq_vector(xdev->pdev, idx));
+#else
+			synchronize_irq(xdev->entry[idx].vector);
+#endif
+		}
+	} else if (xdev->irq_line >= 0) {
+		synchronize_irq(xdev->irq_line);
+	}
+}
+
+int xdma_device_suspend(struct pci_dev *pdev, void *dev_hndl)
+{
+	struct xdma_dev *xdev = dev_hndl;
+	struct xdma_engine *engines[2 * XDMA_CHANNEL_NUM_MAX];
+	int count, locked = 0, i, ret = 0;
+	unsigned long flags;
+
+	if (!xdev || debug_check_dev_hndl(__func__, pdev, dev_hndl) < 0)
+		return -EINVAL;
+	if (poll_mode)
+		return -EOPNOTSUPP;
+	if (xdma_device_dma_unsafe(xdev) || pci_channel_offline(pdev) ||
+	    READ_ONCE(xdev->pm_suspended) ||
+	    xdma_device_flag_check(xdev, XDEV_FLAG_OFFLINE))
+		return -EIO;
+
+	count = xdma_pm_engines(xdev, engines);
+	/* A frozen raw-XDMA writer must not make suspend wait indefinitely. */
+	for (i = 0; i < count; i++) {
+		if (!mutex_trylock(&engines[i]->desc_lock)) {
+			ret = -EBUSY;
+			goto unlock;
+		}
+		locked++;
+	}
+	/* Inspect all engines and close admission in one critical section.
+	 * A temporary OFFLINE on a refused suspend could otherwise suppress
+	 * the next queued async transfer in an interrupt bottom half.
+	 * The bounded lock order is H2C0..N, C2H0..N; xdev->lock is always last.
+	 */
+	local_irq_save(flags);
+	for (i = 0; i < count; i++)
+		spin_lock_nested(&engines[i]->lock, i);
+	for (i = 0; i < count; i++) {
+		struct xdma_engine *engine = engines[i];
+
+		if (!list_empty(&engine->transfer_list) || engine->desc_used ||
+		    engine->running || engine->xdma_perf) {
+			ret = -EBUSY;
+			break;
+		}
+	}
+	if (!ret && xdma_device_flag_test_n_set(xdev, XDEV_FLAG_OFFLINE))
+		ret = -EIO;
+	for (i = count; i > 0; i--)
+		spin_unlock(&engines[i - 1]->lock);
+	local_irq_restore(flags);
+	if (ret)
+		goto unlock;
+	ret = xdma_device_quiesce(xdev);
+	if (ret)
+		goto unlock; /* Failed stop is sticky; never undo quarantine. */
+
+	channel_interrupts_disable(xdev, ~0U);
+	user_interrupts_disable(xdev, ~0U);
+	read_interrupts(xdev);
+	/* A shared legacy IRQ may still run while this PCI device is asleep. */
+	WRITE_ONCE(xdev->pm_suspended, true);
+	xdma_pm_sync_irqs(xdev);
+	for (i = 0; i < count; i++) {
+		struct xdma_engine *engine = engines[i];
+
+		cancel_work_sync(&engine->work);
+		write_register(0, &engine->regs->interrupt_enable_mask, 0);
+	}
+	/* An already-running bottom half could have unmasked its channel. */
+	channel_interrupts_disable(xdev, ~0U);
+	user_interrupts_disable(xdev, ~0U);
+	read_interrupts(xdev);
+
+unlock:
+	while (locked)
+		mutex_unlock(&engines[--locked]->desc_lock);
+	return ret;
+}
+
+static int xdma_pm_restore_irq_routing(struct xdma_dev *xdev)
+{
+	struct interrupt_regs *regs = xdev->bar[xdev->config_bar_idx] +
+				       XDMA_OFS_INT_CTRL;
+	u32 value = 0;
+	u8 pin;
+	int i, ret;
+
+	if (xdev->msix_enabled) {
+		prog_irq_msix_channel(xdev, false);
+		prog_irq_msix_user(xdev, false);
+		return 0;
+	}
+	if (!xdev->msi_enabled) {
+		ret = pci_read_config_byte(xdev->pdev, PCI_INTERRUPT_PIN, &pin);
+		if (ret || !pin || pin > 4)
+			return -EIO;
+		pin--;
+		value = pin | (pin << 8) | (pin << 16) | (pin << 24);
+	}
+	/* MSI uses vector 0; INTx uses the zero-based interrupt pin. */
+	for (i = 0; i < 4; i++)
+		write_register(value, &regs->user_msi_vector[i], 0);
+	for (i = 0; i < 2; i++)
+		write_register(value, &regs->channel_msi_vector[i], 0);
+	return 0;
+}
+
+int xdma_device_resume(struct pci_dev *pdev, void *dev_hndl)
+{
+	struct xdma_dev *xdev = dev_hndl;
+	struct xdma_engine *engines[2 * XDMA_CHANNEL_NUM_MAX];
+	int count, i, ret;
+	unsigned long flags;
+
+	if (!xdev || debug_check_dev_hndl(__func__, pdev, dev_hndl) < 0)
+		return -EINVAL;
+	if (xdma_device_dma_unsafe(xdev) || pci_channel_offline(pdev) ||
+	    !READ_ONCE(xdev->pm_suspended))
+		return -EIO;
+	count = xdma_pm_engines(xdev, engines);
+	/* Prove all channels readable and idle before clearing software state. */
+	for (i = 0; i < count; i++) {
+		ret = engine_wait_idle(engines[i]);
+		if (ret)
+			return ret;
+	}
+	channel_interrupts_disable(xdev, ~0U);
+	user_interrupts_disable(xdev, ~0U);
+	for (i = 0; i < count; i++) {
+		struct xdma_engine *engine = engines[i];
+
+		ret = engine_init_regs(engine);
+		if (ret)
+			return ret;
+		if (read_register(&engine->regs->interrupt_enable_mask) !=
+		    engine->interrupt_enable_mask_value)
+			return -EIO;
+		if (engine->non_incr_addr)
+			write_register(XDMA_CTRL_NON_INCR_ADDR,
+				       &engine->regs->control_w1s, 0);
+		/* Drop completion causes belonging to the previous power epoch. */
+		read_register(&engine->regs->status_rc);
+		spin_lock_irqsave(&engine->lock, flags);
+		engine->running = 0;
+		engine->shutdown = ENGINE_SHUTDOWN_NONE;
+		engine->status = 0;
+		engine->desc_dequeued = 0;
+		engine->desc_idx = 0;
+		spin_unlock_irqrestore(&engine->lock, flags);
+	}
+	ret = xdma_pm_restore_irq_routing(xdev);
+	if (ret)
+		return ret;
+	pci_keep_intx_enabled(pdev);
+	/* Hardware and bookkeeping are ready before callbacks can touch BARs. */
+	WRITE_ONCE(xdev->pm_suspended, false);
+	channel_interrupts_enable(xdev, xdev->mask_irq_h2c | xdev->mask_irq_c2h);
+	user_interrupts_enable(xdev, xdev->mask_irq_user);
+	read_interrupts(xdev);
+	xdma_device_flag_clear(xdev, XDEV_FLAG_OFFLINE);
+	return 0;
 }
 
 int xdma_device_restart(struct pci_dev *pdev, void *dev_hndl)
